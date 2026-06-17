@@ -35,6 +35,7 @@ import {
   Info
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
+import DOMPurify from "dompurify";
 import { db, auth } from "../lib/firebase";
 import { doc, setDoc, serverTimestamp } from "firebase/firestore";
 import FocusTimerPlugin from "./FocusTimerPlugin";
@@ -932,7 +933,7 @@ Please outline your current task or target objective below to resume.`,
                         <div className="my-3.5 p-3.5 bg-black/70 border border-[#00f0ff]/20 flex flex-col items-center justify-center gap-3 animate-fade-in select-none">
                           <div 
                             className="w-32 h-32 flex items-center justify-center bg-[#070708] border border-[#3b494b]/20 p-2 relative"
-                            dangerouslySetInnerHTML={{ __html: msg.logoSvg }} 
+                            dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(msg.logoSvg || "", { USE_PROFILES: { svg: true, svgFilters: true }, FORBID_TAGS: ["script"], FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"] }) }} 
                           />
                           <button
                             type="button"

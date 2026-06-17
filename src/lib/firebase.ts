@@ -126,11 +126,8 @@ export async function signInWithGooglePortal() {
     const credential = await signInWithPopup(auth, googleProvider);
     const user = credential.user;
 
-    const googleCredential = GoogleAuthProvider.credentialFromResult(credential);
-    const accessToken = googleCredential?.accessToken;
-    if (accessToken) {
-      localStorage.setItem("hasex_google_access_token", accessToken);
-    }
+    // SECURITY: Do not persist OAuth tokens in localStorage (XSS-accessible).
+    // Firebase SDK manages the auth session internally.
     
     // Auto sync user representation data container
     const userDocRef = doc(db, "users", user.uid);
