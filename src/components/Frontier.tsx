@@ -22,6 +22,7 @@ export default function Frontier({ onNavigate }: { onNavigate?: (tab: string) =>
       setPerformanceScore("--");
     } catch (err) {
       console.warn("HASEX_OS [FRONTIER STATE WARN] // Error reading history log:", err);
+      setPerformanceScore("--");
     }
   };
 

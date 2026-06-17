@@ -35,7 +35,8 @@ export default function OperatorProfile({ onTriggerQuiz }: OperatorProfileProps)
       if (cached) {
         setEvaluationData(JSON.parse(cached));
       }
-    } catch {
+    } catch (err) {
+      console.warn("HASEX_OS [PROFILE WARN] // Failed to parse cached evaluation data:", err);
       setEvaluationData(null);
     }
   }, [subTab]);
@@ -59,7 +60,8 @@ export default function OperatorProfile({ onTriggerQuiz }: OperatorProfileProps)
     try {
       const cached = localStorage.getItem("hasex_simulated_operator");
       return cached ? JSON.parse(cached) : null;
-    } catch {
+    } catch (err) {
+      console.warn("HASEX_OS [PROFILE WARN] // Failed to parse cached simulated operator:", err);
       return null;
     }
   });

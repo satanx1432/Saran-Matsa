@@ -486,7 +486,22 @@ export default function MaverickEngine() {
       setThreads(finalizedThreads);
       saveThreadsToStorage(finalizedThreads, activeThreadId);
     } catch (err) {
-      console.error(err);
+      console.error("MAVERICK // Diagnostics option API call failed:", err);
+      const fallbackMsg: ChatMessage = {
+        id: `fail-diag-${Date.now()}`,
+        role: "assistant",
+        content: "The diagnostics uplink encountered an issue. Please try again or describe your current situation below.",
+        timestamp: new Date().toISOString()
+      };
+      const fallbackMsgs = [...updatedMessages, fallbackMsg];
+      const fallbackThreads = threads.map(t => {
+        if (t.id === activeThreadId) {
+          return { ...t, messages: fallbackMsgs };
+        }
+        return t;
+      });
+      setThreads(fallbackThreads);
+      saveThreadsToStorage(fallbackThreads, activeThreadId);
     } finally {
       setIsProcessing(false);
     }
