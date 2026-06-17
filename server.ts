@@ -3,6 +3,17 @@ import path from "path";
 import fs from "fs";
 import dotenv from "dotenv";
 import { createServer as createViteServer } from "vite";
+import {
+  getNvidiaApiKey,
+  getRagLlmKey,
+  isApiKeyActive,
+  executeModelCascade,
+  stripMarkdownCodeBlock,
+  parseLlmJsonResponse,
+  computeJournalFallbackEvaluation,
+  classifyTaskTypeByRegex,
+  taskTypeToClientMode,
+} from "./server-utils";
 
 // Load environment variables
 dotenv.config();
@@ -323,31 +334,24 @@ app.post("/api/suggest-time", async (req, res) => {
   }
 
   // Check if RAG_LLM_API_KEY (NVIDIA NIM API key) is available to execute the primary advice suggestion
-  const ragLlmKey = process.env.RAG_LLM_API_KEY || process.env.NVIDIA_API_KEY;
-  const isRagLlmActive = !!ragLlmKey && ragLlmKey !== "MY_RAG_LLM_API_KEY" && ragLlmKey !== "MY_NVIDIA_API_KEY" && ragLlmKey !== "";
+  const ragLlmKey = getRagLlmKey();
 
-  if (isRagLlmActive) {
+  if (ragLlmKey) {
     try {
-      const response = await fetch("https://integrate.api.nvidia.com/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${ragLlmKey}`
-        },
-        body: JSON.stringify({
-          model: "nvidia/llama-3.1-nemotron-70b-instruct",
+      const result = await executeModelCascade(
+        {
           messages: [
             { role: "user", content: `Based on the task name: "${taskName}", suggest a perfect time today to work/study on this task. Write a single sentence. Make the wording extremely simple, friendly, easy-to-understand, so even a 4-year-old child will immediately understand it. Start the response with "HASEX suggests:"` }
           ],
+          apiKey: ragLlmKey,
+          models: ["nvidia/llama-3.1-nemotron-70b-instruct"],
           temperature: 0.5,
-          max_tokens: 150
-        })
-      });
-      if (response.ok) {
-        const data = await response.json();
-        if (data && data.choices && data.choices[0] && data.choices[0].message) {
-          return res.json({ suggestion: data.choices[0].message.content.trim() });
-        }
+          logPrefix: "HASEX_OS_SUGGEST",
+        },
+        callNvidiaChatModel
+      );
+      if (result) {
+        return res.json({ suggestion: result.content.trim() });
       }
     } catch (err) {
       console.error("HASEX_OS // Dynamic suggestion NVIDIA API fetch fail:", err);
@@ -374,8 +378,8 @@ app.post("/api/analyze", async (req, res) => {
   }
 
   // Check if RAG_LLM_API_KEY (NVIDIA NIM API key) is available to execute the primary analysis
-  const ragLlmKey = process.env.RAG_LLM_API_KEY || process.env.NVIDIA_API_KEY;
-  const isRagLlmActive = !!ragLlmKey && ragLlmKey !== "MY_RAG_LLM_API_KEY" && ragLlmKey !== "MY_NVIDIA_API_KEY" && ragLlmKey !== "";
+  const analyzeRagKey = getRagLlmKey();
+  const isRagLlmActive = !!analyzeRagKey;
 
   const systemPrompt = `You are "NEXUS Core Analyzer", the primary focus checker inside Maverick, designed to turn study/work logs into simple, actionable insights.
   Your task is to review the user's focus log entries, determine what actually occurred to drift their focus, and generate a structured JSON analysis result with a flowchart.
@@ -441,59 +445,28 @@ app.post("/api/analyze", async (req, res) => {
     console.log("HASEX_OS // RAG_LLM_API_KEY detected. Directing data mode analysis pipeline to Flash (Primary)...");
     
     const candidateModels = [
-      "meta/llama-3.1-8b-instruct", // Maps to Flash
-      "deepseek-ai/deepseek-r1",   // Maps to DeepSeek Pro
+      "meta/llama-3.1-8b-instruct",
+      "deepseek-ai/deepseek-r1",
       "nvidia/llama-3.1-nemotron-70b-instruct"
     ];
 
-    let apiResponse = null;
-    let latestError = null;
+    const cascadeResult = await executeModelCascade(
+      {
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: `Analyze this raw stream and return the structured schema including the flowchart analysis: "${rawText}"` }
+        ],
+        apiKey: analyzeRagKey!,
+        models: candidateModels,
+        temperature: 0.2,
+        logPrefix: "HASEX_OS_ANALYZE",
+      },
+      callNvidiaChatModel
+    );
 
-    for (const model of candidateModels) {
+    if (cascadeResult) {
       try {
-        const response = await fetch("https://integrate.api.nvidia.com/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${ragLlmKey}`
-          },
-          body: JSON.stringify({
-            model: model,
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: `Analyze this raw stream and return the structured schema including the flowchart analysis: "${rawText}"` }
-            ],
-            temperature: 0.2,
-            max_tokens: 1536,
-            top_p: 0.7
-          })
-        });
-
-        if (response.ok) {
-          apiResponse = await response.json();
-          break;
-        } else {
-          const text = await response.text();
-          console.warn(`HASEX_OS // NVIDIA analyze model ${model} failed:`, response.status, text);
-          latestError = new Error(`NVIDIA Model failed with status ${response.status}`);
-        }
-      } catch (err: any) {
-        console.warn(`HASEX_OS // NVIDIA analyze model ${model} connectivity error:`, err);
-        latestError = err;
-      }
-    }
-
-    if (apiResponse && apiResponse.choices && apiResponse.choices[0] && apiResponse.choices[0].message) {
-      try {
-        let responseText = apiResponse.choices[0].message.content.trim();
-        // Handle common markdown wraps
-        if (responseText.startsWith("```")) {
-          responseText = responseText.replace(/^```[a-zA-Z]*\n/, "");
-          responseText = responseText.replace(/\n```$/, "");
-        }
-        responseText = responseText.trim();
-
-        const parsedData = JSON.parse(responseText);
+        const parsedData = parseLlmJsonResponse(cascadeResult.content);
         return res.json({
           ...parsedData,
           usingFallback: false,
@@ -535,12 +508,8 @@ app.post("/api/hasex-engine", async (req, res) => {
   };
 
   // Check if NVIDIA_API_KEY is active
-  const activeNvidiaKey = process.env.NVIDIA_API_KEY || process.env.RAG_LLM_API_KEY;
-  const isNvidiaActive = !!activeNvidiaKey && 
-                         activeNvidiaKey !== "MY_NVIDIA_API_KEY" && 
-                         activeNvidiaKey !== "MY_RAG_LLM_API_KEY" && 
-                         activeNvidiaKey !== "";
-  const isLlmActive = isNvidiaActive;
+  const activeNvidiaKey = getNvidiaApiKey();
+  const isLlmActive = !!activeNvidiaKey;
 
   // 10-Question Diagnostic Diagnostic System Sequence
   const diagnosticQuestions = [
@@ -719,42 +688,31 @@ Respond with ONLY the classification string in double quotes: "CREATOR" or "LEAR
       selectedModel = "meta/llama-3.3-70b-instruct";
     }
 
-    const fallbackModels = [
-      "meta/llama-3.1-8b-instruct",
-      "nvidia/nemotron-nano-12b"
-    ];
+    const modelsToTry = [selectedModel, "meta/llama-3.1-8b-instruct", "nvidia/nemotron-nano-12b"];
 
-    const modelsToTry = [selectedModel, ...fallbackModels];
+    const cascadeResult = await executeModelCascade(
+      {
+        messages: formattedMsgs,
+        apiKey: activeNvidiaKey!,
+        models: modelsToTry,
+        temperature: 0.2,
+        responseFormat: "json_object",
+        logPrefix: "MAVERICK_ENGINE",
+      },
+      callNvidiaChatModel
+    );
 
-    let success = false;
-    let finalPayload: any = null;
-    let selectedModelUsed = "";
-
-    for (const model of modelsToTry) {
+    if (cascadeResult) {
       try {
-        console.log(`MAVERICK_ENGINE // Attempting model: ${model}...`);
-        const responseText = await callNvidiaChatModel(model, formattedMsgs, activeNvidiaKey, {
-          temperature: 0.2,
-          responseFormat: "json_object"
+        const finalPayload = parseLlmJsonResponse(cascadeResult.content);
+        return res.json({
+          ...finalPayload,
+          sourceModel: cascadeResult.model,
+          usingFallback: false
         });
-
-        const parsed = JSON.parse(responseText.replace(/```json|```/g, "").trim());
-        console.log(`MAVERICK_ENGINE // Model [${model}] succeeded.`);
-        finalPayload = parsed;
-        selectedModelUsed = model;
-        success = true;
-        break;
       } catch (err: any) {
-        console.warn(`MAVERICK_ENGINE // Model [${model}] failed: ${err?.message || err}. Trying next in cascade...`);
+        console.warn(`MAVERICK_ENGINE // JSON parse failed after cascade success: ${err?.message}`);
       }
-    }
-
-    if (success && finalPayload) {
-      return res.json({
-        ...finalPayload,
-        sourceModel: selectedModelUsed,
-        usingFallback: false
-      });
     }
   }
 
@@ -867,12 +825,8 @@ app.post("/api/nvidia-agent", async (req, res) => {
   }
 
   // Handle single unified API key preference - prioritizing NVIDIA_API_KEY from backend env configs
-  const activeNvidiaKey = process.env.NVIDIA_API_KEY || process.env.RAG_LLM_API_KEY;
-  const isNvidiaActive = !!activeNvidiaKey && 
-                         activeNvidiaKey !== "MY_NVIDIA_API_KEY" && 
-                         activeNvidiaKey !== "MY_RAG_LLM_API_KEY" && 
-                         activeNvidiaKey !== "";
-  const isLlmActive = isNvidiaActive;
+  const agentNvidiaKey = getNvidiaApiKey();
+  const isLlmActive = !!agentNvidiaKey;
 
   const lastUserMsg = messages[messages.length - 1]?.content || "";
   const queryLower = lastUserMsg.toLowerCase();
@@ -953,62 +907,40 @@ Format response exactly in JSON: { "taskType": "CODING", "complexity": 80 }`
         "llama-3.2-1b-instruct"
       ];
 
-      let classificationSuccess = false;
-      for (const rModel of routerModels) {
-        try {
-          console.log(`MAVERICK_ROUTER // Directing classification signal to node ${rModel}...`);
-          const routingResponse = await callNvidiaChatModel(rModel, routerPayload, activeNvidiaKey, { temperature: 0.1, responseFormat: "json" });
-          const parsed = JSON.parse(routingResponse.replace(/```json|```/g, "").trim());
-          if (parsed && parsed.taskType) {
-            taskType = parsed.taskType.toUpperCase() as any;
-            complexityScore = parsed.complexity || 50;
-            classificationSuccess = true;
-            break;
-          }
-        } catch (err) {
-          console.warn(`MAVERICK_ROUTER // Node ${rModel} routing failure. Escalating...`);
-        }
-      }
+      const routerResult = await executeModelCascade(
+        {
+          messages: routerPayload,
+          apiKey: agentNvidiaKey!,
+          models: routerModels,
+          temperature: 0.1,
+          responseFormat: "json",
+          logPrefix: "MAVERICK_ROUTER",
+        },
+        callNvidiaChatModel
+      );
 
-      if (!classificationSuccess) {
+      if (routerResult) {
+        const parsed = parseLlmJsonResponse(routerResult.content);
+        if (parsed && parsed.taskType) {
+          taskType = parsed.taskType.toUpperCase() as any;
+          complexityScore = parsed.complexity || 50;
+        } else {
+          throw new Error("Router cascade returned invalid payload.");
+        }
+      } else {
         throw new Error("Router cascade failed.");
       }
     } catch {
       // RegEx fallback router
-      const isCode = /code|programming|bug|write|js|ts|python|css|html|react|svg|logo|build|function|compiler|error|syntax/i.test(queryLower);
-      const isPlan = /plan|brainstorm|strategy|schedule|sequence|design|project|roadmap/i.test(queryLower);
-      const isJournal = /journal|reflect|feeling|mood|thought|diary|review|log/i.test(queryLower);
-      const isStudy = /explain|understand|learn|concept|theory|academic|tutorial/i.test(queryLower);
-
-      if (isCode) {
-        taskType = "CODING";
-        complexityScore = 75;
-      } else if (isPlan) {
-        taskType = "PLANNING";
-        complexityScore = 65;
-      } else if (isJournal) {
-        taskType = "EXECUTION";
-        complexityScore = 40;
-      } else if (isStudy) {
-        taskType = "LEARNING";
-        complexityScore = 55;
-      } else {
-        taskType = "CHAT";
-        complexityScore = 30;
-      }
+      const classified = classifyTaskTypeByRegex(queryLower);
+      taskType = classified.taskType;
+      complexityScore = classified.complexity;
     }
   } else {
     // Falls back to regex if no API key is specified
-    const isCode = /code|programming|bug|write|js|ts|python|css|html|react|svg|logo|build|function|compiler|error|syntax/i.test(queryLower);
-    const isPlan = /plan|brainstorm|strategy|schedule|sequence|design|project|roadmap/i.test(queryLower);
-    const isJournal = /journal|reflect|feeling|mood|thought|diary|review|log/i.test(queryLower);
-    const isStudy = /explain|understand|learn|concept|theory|academic|tutorial/i.test(queryLower);
-
-    if (isCode) taskType = "CODING";
-    else if (isPlan) taskType = "PLANNING";
-    else if (isJournal) taskType = "EXECUTION";
-    else if (isStudy) taskType = "LEARNING";
-    else taskType = "CHAT";
+    const classified = classifyTaskTypeByRegex(queryLower);
+    taskType = classified.taskType;
+    complexityScore = classified.complexity;
   }
 
   // Ensure validity of task type
@@ -1041,43 +973,33 @@ Format response exactly in JSON: { "taskType": "CODING", "complexity": 80 }`
   modelCascade.push("meta/llama-3.1-8b-instruct");
 
   // 3. EXECUTE CASCADE OR RENDER LOCAL EMULATION
-  let apiResponseContent = "";
-  let finalModelUsed = "";
-  let success = false;
-
   if (isLlmActive) {
     const requestMessages = [
       { role: "system", content: systemPrompt },
       ...messages
     ];
 
-    for (const model of modelCascade) {
-      try {
-        console.log(`MAVERICK_ORCHESTRATOR // Executing model: ${model}...`);
-        apiResponseContent = await callNvidiaChatModel(model, requestMessages, activeNvidiaKey, { temperature: 0.4 });
-        finalModelUsed = model;
-        success = true;
-        break;
-      } catch (err: any) {
-        console.warn(`MAVERICK_ORCHESTRATOR // Model ${model} execution error: ${err?.message || err}. Initiating escalation cascade...`);
-      }
+    const cascadeResult = await executeModelCascade(
+      {
+        messages: requestMessages,
+        apiKey: agentNvidiaKey!,
+        models: modelCascade,
+        temperature: 0.4,
+        logPrefix: "MAVERICK_ORCHESTRATOR",
+      },
+      callNvidiaChatModel
+    );
+
+    if (cascadeResult) {
+      return res.json({
+        content: cascadeResult.content,
+        usingFallback: false,
+        sourceModel: cascadeResult.model,
+        detectedMode: taskTypeToClientMode(taskType),
+        taskType,
+        complexityScore
+      });
     }
-  }
-
-  if (success && apiResponseContent) {
-    let clientMode: "learn" | "code" | "brainstorm" | "journal" = "learn";
-    if (taskType === "CODING" || taskType === "CREATIVE") clientMode = "code";
-    else if (taskType === "PLANNING") clientMode = "brainstorm";
-    else if (taskType === "EXECUTION") clientMode = "journal";
-
-    return res.json({
-      content: apiResponseContent,
-      usingFallback: false,
-      sourceModel: finalModelUsed,
-      detectedMode: clientMode,
-      taskType,
-      complexityScore
-    });
   }
 
   // HIGH FIDELITY LITERATE FALLBACK SIMULATION (EL15, action-focused)
@@ -1113,15 +1035,10 @@ Are you fully insulated and ready to go? Tell me when you're set. If you'd like 
 What's the biggest obstacle or target on your desk right now? Let's dismantle it. If you want a focused session to work on it, let me know when to start the timer.`;
   }
 
-  let finalClientMode: "learn" | "code" | "brainstorm" | "journal" = "learn";
-  if (taskType === "CODING" || taskType === "CREATIVE") finalClientMode = "code";
-  else if (taskType === "PLANNING") finalClientMode = "brainstorm";
-  else if (taskType === "EXECUTION") finalClientMode = "journal";
-
   return res.json({
     content: textResult,
     usingFallback: true,
-    detectedMode: finalClientMode,
+    detectedMode: taskTypeToClientMode(taskType),
     taskType,
     complexityScore
   });
@@ -1162,11 +1079,7 @@ app.post("/api/transcribe", async (req, res) => {
   const cleanFinalText = sanitizeTranscript(selectedText);
 
   // Fallback simulator if no API key is present or no audio provided
-  const isKeyEmpty = !speechToTextKey || 
-                     speechToTextKey === "MY_SPEECH_TO_TEXT_API_KEY" || 
-                     speechToTextKey === "MY_NVIDIA_API_KEY" || 
-                     speechToTextKey === "MY_RAG_LLM_API_KEY" ||
-                     speechToTextKey === "";
+  const isKeyEmpty = !isApiKeyActive(speechToTextKey);
 
   if (isKeyEmpty || !audio) {
     return res.json({
@@ -1283,7 +1196,7 @@ app.post("/api/rag-query", async (req, res) => {
 
   if (systemIndex === "1") {
     const ragKey = process.env.RAG_API_KEY;
-    const isMock = !ragKey || ragKey === "MY_RAG_API_KEY" || ragKey === "";
+    const isMock = !isApiKeyActive(ragKey);
 
     console.log(`HASEX_OS // RAG System 1 (NVIDIA NeMo Retriever) selected. Key active: ${!isMock}`);
 
@@ -1311,7 +1224,7 @@ app.post("/api/rag-query", async (req, res) => {
   
   else if (systemIndex === "2") {
     const pineconeKey = process.env.RAG_SYSTEM_2_API_KEY;
-    const isMock = !pineconeKey || pineconeKey === "MY_RAG_SYSTEM_2_API_KEY" || pineconeKey === "";
+    const isMock = !isApiKeyActive(pineconeKey);
 
     console.log(`HASEX_OS // RAG System 2 (Pinecone Enterprise Search) selected. Key active: ${!isMock}`);
 
@@ -1345,7 +1258,7 @@ app.post("/api/rag-query", async (req, res) => {
   else {
     // System 3: Qdrant Decentralized Telemetry Index
     const qdrantKey = process.env.RAG_SYSTEM_3_API_KEY;
-    const isMock = !qdrantKey || qdrantKey === "MY_RAG_SYSTEM_3_API_KEY" || qdrantKey === "";
+    const isMock = !isApiKeyActive(qdrantKey);
 
     console.log(`HASEX_OS // RAG System 3 (Qdrant Global Telemetry) selected. Key active: ${!isMock}`);
 
@@ -1382,7 +1295,7 @@ app.post("/api/generate-synthetic", async (req, res) => {
   const syntheticKey = process.env.SYNTHETIC_DATA_API_KEY;
   const { templateName, count } = req.body;
 
-  if (!syntheticKey || syntheticKey === "MY_SYNTHETIC_DATA_API_KEY" || syntheticKey === "") {
+  if (!isApiKeyActive(syntheticKey)) {
     console.log("HASEX_OS // SYNTHETIC_DATA_API_KEY is not configured. Performing fallback synthetic generation.");
 
     // High quality synthetic telemetry scenarios
@@ -1439,11 +1352,8 @@ app.post("/api/journal-generate-summary", async (req, res) => {
     return res.status(400).json({ error: "Missing sections data for assessment." });
   }
 
-  const activeNvidiaKey = process.env.NVIDIA_API_KEY || process.env.RAG_LLM_API_KEY;
-  const isLlmActive = !!activeNvidiaKey && 
-                       activeNvidiaKey !== "MY_NVIDIA_API_KEY" && 
-                       activeNvidiaKey !== "MY_RAG_LLM_API_KEY" && 
-                       activeNvidiaKey !== "";
+  const journalNvidiaKey = getNvidiaApiKey();
+  const isLlmActive = !!journalNvidiaKey;
 
   const systemPrompt = `You are Maverick Journal Mode Analysis Engine. Your job is to review the 7 completed sections of the operator's daily behavioral log and extract a high-fidelity, structured performance evaluation simulated on nvidia/gpt-oss-20b.
 
@@ -1503,152 +1413,46 @@ Analyze this log and output the JSON evaluation structure:`;
 
   if (!isLlmActive) {
     console.log("MAVERICK_JOURNAL // Fallback local engine evaluator active.");
-    
-    // Rigorous score calculation based on user request ("the scores should be changed")
-    let score = 65; 
-    const winsCount = sections.section1?.length || 0;
-    const procrastinationsCount = sections.section2?.length || 0;
-    const mistakesCount = sections.section3?.length || 0;
-    const lessonsCount = sections.section4?.length || 0;
-    const tomorrowCount = sections.section5?.length || 0;
-
-    score += winsCount * 4;
-    score -= procrastinationsCount * 8;
-    score -= mistakesCount * 10;
-    score = Math.max(5, Math.min(100, score));
-
-    const procLevel = procrastinationsCount >= 3 ? "high" : procrastinationsCount >= 2 ? "medium" : "low";
-    const patternTags = ["DISCIPLINED_BUILDER", "HIGH_VELOCITY_OPERATOR", "CONTEXT_SWITCHER", "COGNITIVE_DRIFTER", "ACQUISITIVE_STUDENT"];
-    const tag = winsCount >= 4 && procrastinationsCount <= 1 ? patternTags[0] : patternTags[2];
-
-    const firstWin = (sections.section1 || []).find((e: string) => e?.trim() !== "") || "Consistent focal progress";
-    const firstProc = (sections.section2 || []).find((e: string) => e?.trim() !== "") || "None explicitly tracked";
-    const firstMistake = (sections.section3 || []).find((e: string) => e?.trim() !== "") || "no critical errors logged";
-
-    let outputLevel = "Moderate";
-    if (winsCount >= 4) outputLevel = "High";
-    else if (winsCount <= 1) outputLevel = "Sub-optimal";
-    
-    let focusQuality = "Segmented";
-    if (procrastinationsCount === 0 && mistakesCount === 0) focusQuality = "Concentrated";
-    else if (procrastinationsCount > 2 || mistakesCount > 2) focusQuality = "Intermittent";
-    
-    let OverallPerformance = "Satisfactory";
-    if (score < 50) OverallPerformance = "Deficient";
-    else if (score < 70) OverallPerformance = "Marginal";
-    else if (score > 85) OverallPerformance = "Exceptional";
-
-    const consistentParagraph = `DAILY EVALUATOR REPORT: Daily output level is determined to be ${outputLevel} with ${focusQuality} focus quality. Procrastination is rated ${procLevel.toUpperCase()} due to deferrals on "${firstProc}". Mistakes include "${firstMistake}". The key failure cause is identified as the tendency to delay complex execution segments, which restricted optimal session continuity. The overall performance level is graded as ${OverallPerformance} based on these specific behavioral metrics.`;
-
-    const fallbackResponse = {
-      performanceScore: score,
-      procrastinationLevel: procLevel,
-      behaviorPatternTag: tag,
-      keyWeakness: firstProc,
-      keyStrength: firstWin,
-      tomorrowFocusRule: sections.section5?.[0] ? `Attack Tomorrow's primary target with zero warm-up overhead: ${sections.section5[0]}` : "Execute early focus blocks blockaded from distractions.",
-      structuredBehaviorParagraph: consistentParagraph,
-      terminalOutputText: "Journal completed for today."
-    };
-
+    const fallbackResponse = computeJournalFallbackEvaluation(sections);
     return res.json({ success: true, evaluation: fallbackResponse, source: "SECURE_ENGINE_LOCAL" });
   }
 
   // Loop with robust model cascade fallback sequence
-  const modelsToTry = [
+  const journalModels = [
     "nvidia/gpt-oss-20b",
     "meta/llama-3.1-8b-instruct",
     "meta/llama-3.3-70b-instruct",
     "nvidia/nemotron-nano-12b"
   ];
 
-  let rawResponseText = "";
-  let finalModelUsed = "";
-  let success = false;
-
-  for (const model of modelsToTry) {
-    try {
-      console.log(model);
-      console.log(`MAVERICK_JOURNAL // Requesting guided analysis from secure cascade node block: ${model}...`);
-      rawResponseText = await callNvidiaChatModel(model, [
+  const cascadeResult = await executeModelCascade(
+    {
+      messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt }
-      ], activeNvidiaKey, { temperature: 0.9, responseFormat: "json" });
-      
-      if (rawResponseText && rawResponseText.trim().length > 0) {
-        finalModelUsed = model;
-        success = true;
-        break;
-      }
-    } catch (modelErr: any) {
-      console.warn(`MAVERICK_JOURNAL // Secure node failure for ${model}: ${modelErr?.message || modelErr}. Escalating connection cascade...`);
-    }
-  }
+      ],
+      apiKey: journalNvidiaKey!,
+      models: journalModels,
+      temperature: 0.9,
+      responseFormat: "json",
+      logPrefix: "MAVERICK_JOURNAL",
+    },
+    callNvidiaChatModel
+  );
 
-  if (!success || !rawResponseText) {
+  if (!cascadeResult) {
     console.warn("MAVERICK_JOURNAL // All secure remote cascade node points failed. Performing emergency hot-swap to local assessment.");
-    // Emergency local fallback
-    let score = 65;
-    const winsCount = sections.section1?.length || 0;
-    const procrastinationsCount = sections.section2?.length || 0;
-    const mistakesCount = sections.section3?.length || 0;
-    const lessonsCount = sections.section4?.length || 0;
-    const tomorrowCount = sections.section5?.length || 0;
-
-    score += winsCount * 4;
-    score -= procrastinationsCount * 8;
-    score -= mistakesCount * 10;
-    score = Math.max(5, Math.min(100, score));
-
-    const procLevel = procrastinationsCount >= 3 ? "high" : procrastinationsCount >= 2 ? "medium" : "low";
-    const patternTags = ["DISCIPLINED_BUILDER", "HIGH_VELOCITY_OPERATOR", "CONTEXT_SWITCHER", "COGNITIVE_DRIFTER", "ACQUISITIVE_STUDENT"];
-    const tag = winsCount >= 4 && procrastinationsCount <= 1 ? patternTags[0] : patternTags[2];
-
-    const firstWin = (sections.section1 || []).find((e: string) => e?.trim() !== "") || "Consistent focal progress";
-    const firstProc = (sections.section2 || []).find((e: string) => e?.trim() !== "") || "None explicitly tracked";
-    const firstMistake = (sections.section3 || []).find((e: string) => e?.trim() !== "") || "no critical errors logged";
-
-    let outputLevel = "Moderate";
-    if (winsCount >= 4) outputLevel = "High";
-    else if (winsCount <= 1) outputLevel = "Sub-optimal";
-    
-    let focusQuality = "Segmented";
-    if (procrastinationsCount === 0 && mistakesCount === 0) focusQuality = "Concentrated";
-    else if (procrastinationsCount > 2 || mistakesCount > 2) focusQuality = "Intermittent";
-    
-    let OverallPerformance = "Satisfactory";
-    if (score < 50) OverallPerformance = "Deficient";
-    else if (score < 70) OverallPerformance = "Marginal";
-    else if (score > 85) OverallPerformance = "Exceptional";
-
-    const consistentParagraph = `DAILY EVALUATOR REPORT: Daily output level is determined to be ${outputLevel} with ${focusQuality} focus quality. Procrastination is rated ${procLevel.toUpperCase()} due to deferrals on "${firstProc}". Mistakes include "${firstMistake}". The key failure cause is identified as the tendency to delay complex execution segments, which restricted optimal session continuity. The overall performance level is graded as ${OverallPerformance} based on these specific behavioral metrics.`;
-
-    const emergencyResponse = {
-      performanceScore: score,
-      procrastinationLevel: procLevel,
-      behaviorPatternTag: tag,
-      keyWeakness: firstProc,
-      keyStrength: firstWin,
-      tomorrowFocusRule: sections.section5?.[0] ? `Attack Tomorrow's primary target with zero warm-up overhead: ${sections.section5[0]}` : "Execute early focus blocks blockaded from distractions.",
-      structuredBehaviorParagraph: consistentParagraph,
-      terminalOutputText: "Journal completed for today."
-    };
-
+    const emergencyResponse = computeJournalFallbackEvaluation(sections);
     return res.json({ success: true, evaluation: emergencyResponse, source: "SECURE_ENGINE_EMERGENCY" });
   }
 
   try {
     let parsed: any;
     try {
-      let clean = rawResponseText.trim();
-      if (clean.startsWith("```json")) {
-        clean = clean.replace(/^```json/, "").replace(/```$/, "").trim();
-      } else if (clean.startsWith("```")) {
-        clean = clean.replace(/^```/, "").replace(/```$/, "").trim();
-      }
-      parsed = JSON.parse(clean);
+      parsed = parseLlmJsonResponse(cascadeResult.content);
     } catch (parseError) {
-      console.error("Journal output JSON parse failed. Extracting fields manually:", rawResponseText);
+      console.error("Journal output JSON parse failed. Extracting fields manually:", cascadeResult.content);
+      const rawResponseText = cascadeResult.content;
       const scoreMatch = rawResponseText.match(/"performanceScore":\s*(\d+)/);
       const procMatch = rawResponseText.match(/"procrastinationLevel":\s*"([^"]+)"/);
       const tagMatch = rawResponseText.match(/"behaviorPatternTag":\s*"([^"]+)"/);

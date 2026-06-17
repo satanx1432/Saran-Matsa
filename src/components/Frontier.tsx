@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { motion } from "motion/react";
+import { STORAGE_KEYS, getStorageJson } from "../lib/storage";
 
 export default function Frontier({ onNavigate }: { onNavigate?: (tab: string) => void }) {
   const [currentDate, setCurrentDate] = useState<string>("");
@@ -7,16 +8,12 @@ export default function Frontier({ onNavigate }: { onNavigate?: (tab: string) =>
 
   const loadLatestScore = () => {
     try {
-      const savedLogs = localStorage.getItem("maverick_journal_history");
-      if (savedLogs) {
-        const historyList = JSON.parse(savedLogs);
-        if (historyList && historyList.length > 0) {
-          // Look for today's log or fallback to the most recent log
-          const latestLog = historyList[0];
-          if (latestLog && latestLog.performanceScore !== undefined) {
-            setPerformanceScore(`${latestLog.performanceScore}`);
-            return;
-          }
+      const historyList = getStorageJson<any[]>(STORAGE_KEYS.JOURNAL_HISTORY);
+      if (historyList && historyList.length > 0) {
+        const latestLog = historyList[0];
+        if (latestLog && latestLog.performanceScore !== undefined) {
+          setPerformanceScore(`${latestLog.performanceScore}`);
+          return;
         }
       }
       setPerformanceScore("--");
