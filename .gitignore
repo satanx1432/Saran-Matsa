@@ -6,3 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
+chat_history.sql
+chat_history_audit.jsonl

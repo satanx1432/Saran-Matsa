@@ -116,8 +116,8 @@ service cloud.firestore {
 
     // Evaluations matching block
     match /evaluations/{evaluationId} {
-      allow read: if isValidId(evaluationId);
-      allow create, update: if isValidId(evaluationId) && isValidEvaluation(incoming());
+      allow read: if isSignedIn() && isValidId(evaluationId);
+      allow create, update: if isSignedIn() && isValidId(evaluationId) && isValidEvaluation(incoming());
       allow delete: if isSignedIn() && evaluationId == request.auth.uid;
     }
   }

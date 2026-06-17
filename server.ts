@@ -3,12 +3,23 @@ import path from "path";
 import fs from "fs";
 import dotenv from "dotenv";
 import { createServer as createViteServer } from "vite";
+import rateLimit from "express-rate-limit";
 
 // Load environment variables
 dotenv.config();
 
 const app = express();
 const PORT = 3000;
+
+// --- SECURITY: Rate limiting to prevent API key exhaustion and abuse ---
+const apiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many requests. Please wait before retrying." }
+});
+app.use("/api/", apiLimiter);
 
 // Helper to interact with NVIDIA NIM chat completion model
 async function callNvidiaChatModel(
@@ -65,8 +76,8 @@ async function callNvidiaChatModel(
   return resJson.choices?.[0]?.message?.content || "";
 }
 
-// Body parser
-app.use(express.json());
+// Body parser with size limit to prevent DoS via oversized payloads
+app.use(express.json({ limit: "1mb" }));
 
 // Fallback high-fidelity mocked analysis generator in case LLM client is not initialized
 function getSimulatedAnalysis(rawText: string) {
@@ -321,6 +332,9 @@ app.post("/api/suggest-time", async (req, res) => {
   if (!taskName) {
     return res.status(400).json({ error: "Missing taskName key." });
   }
+  if (typeof taskName !== "string" || taskName.length > 500) {
+    return res.status(400).json({ error: "taskName must be a string of 500 characters or fewer." });
+  }
 
   // Check if RAG_LLM_API_KEY (NVIDIA NIM API key) is available to execute the primary advice suggestion
   const ragLlmKey = process.env.RAG_LLM_API_KEY || process.env.NVIDIA_API_KEY;
@@ -371,6 +385,9 @@ app.post("/api/analyze", async (req, res) => {
   
   if (!rawText || String(rawText).trim().length === 0) {
     return res.status(400).json({ error: "Empty cognitive input stream is invalid." });
+  }
+  if (typeof rawText !== "string" || rawText.length > 10000) {
+    return res.status(400).json({ error: "rawText must be a string of 10,000 characters or fewer." });
   }
 
   // Check if RAG_LLM_API_KEY (NVIDIA NIM API key) is available to execute the primary analysis
@@ -523,6 +540,9 @@ app.post("/api/hasex-engine", async (req, res) => {
 
   if (!userInput || String(userInput).trim().length === 0) {
     return res.status(400).json({ error: "Input command cannot be blank." });
+  }
+  if (typeof userInput !== "string" || userInput.length > 5000) {
+    return res.status(400).json({ error: "userInput must be a string of 5,000 characters or fewer." });
   }
 
   const traits = currentTraits || {
@@ -860,7 +880,8 @@ Respond with ONLY the classification string in double quotes: "CREATOR" or "LEAR
 
 // NVIDIA AI Agent Proxy API Endpoint
 app.post("/api/nvidia-agent", async (req, res) => {
-  const { messages, rag_embedding_key, rag_vector_db_key, rag_llm_key, mode, hasImage, hasDoc } = req.body;
+  // SECURITY: API keys are sourced exclusively from server env vars — never from client payloads
+  const { messages, mode, hasImage, hasDoc } = req.body;
 
   if (!messages || !Array.isArray(messages)) {
     return res.status(400).json({ error: "Invalid messages conversation stream payload." });
@@ -1129,8 +1150,8 @@ What's the biggest obstacle or target on your desk right now? Let's dismantle it
 
 // SPEECH-TO-TEXT ENDPOINT Proxy utilizing Whisper v3
 app.post("/api/transcribe", async (req, res) => {
-  const suppliedKey = req.body.apiKey;
-  const speechToTextKey = suppliedKey || process.env.SPEECH_TO_TEXT_API_KEY || process.env.NVIDIA_API_KEY || process.env.RAG_LLM_API_KEY;
+  // SECURITY: Never accept API keys from the client — use only server-side env vars
+  const speechToTextKey = process.env.SPEECH_TO_TEXT_API_KEY || process.env.NVIDIA_API_KEY || process.env.RAG_LLM_API_KEY;
   const { audio, mimeType } = req.body;
   const decoderModel = "Whisper v3";
 
@@ -1702,13 +1723,12 @@ app.post("/api/save-mysql-history", (req, res) => {
     mysqlSimulatedDatabase.push(record);
   }
 
-  // File system append of raw MySQL commands for physical audit proofing
+  // Audit log: write as JSON-lines instead of raw SQL to prevent injection
   try {
-    const sqlStmt = `INSERT INTO hasex_chat_history (id, userId, mode, title, messagesJson, timestamp) VALUES ('${id.replace(/'/g, "''")}', '${userId.replace(/'/g, "''")}', '${mode.replace(/'/g, "''")}', '${title.replace(/'/g, "''")}', '${messagesJson.replace(/'/g, "''")}', '${timestamp}') ON DUPLICATE KEY UPDATE title='${title.replace(/'/g, "''")}', messagesJson='${messagesJson.replace(/'/g, "''")}', timestamp='${timestamp}';\n`;
-    fs.appendFileSync(path.join(process.cwd(), "chat_history.sql"), sqlStmt, "utf8");
-    console.log(`HASEX_OS [MYSQL ENGINE] // Appended SQL transaction records for ID: ${id}`);
+    const auditEntry = JSON.stringify({ action: "UPSERT", id, userId, mode, title, timestamp, logged_at: new Date().toISOString() }) + "\n";
+    fs.appendFileSync(path.join(process.cwd(), "chat_history_audit.jsonl"), auditEntry, "utf8");
   } catch (err) {
-    console.warn("HASEX_OS [MYSQL WARNING] // Failed writing SQL file append:", err);
+    console.warn("HASEX_OS [AUDIT WARNING] // Failed writing audit log:", err);
   }
 
   return res.json({ 
@@ -1736,13 +1756,12 @@ app.post("/api/delete-mysql-history", (req, res) => {
     mysqlSimulatedDatabase.splice(idx, 1);
   }
   
-  // Also append DELETE command to SQL stream
+  // Audit log: write as JSON-lines instead of raw SQL to prevent injection
   try {
-    const sqlStmt = `DELETE FROM hasex_chat_history WHERE id = '${id.replace(/'/g, "''")}';\n`;
-    fs.appendFileSync(path.join(process.cwd(), "chat_history.sql"), sqlStmt, "utf8");
-    console.log(`HASEX_OS [MYSQL ENGINE] // Appended DELETE transaction of ${id}`);
+    const auditEntry = JSON.stringify({ action: "DELETE", id, logged_at: new Date().toISOString() }) + "\n";
+    fs.appendFileSync(path.join(process.cwd(), "chat_history_audit.jsonl"), auditEntry, "utf8");
   } catch (err) {
-    console.warn("HASEX_OS // Error appending delete raw sql statement:", err);
+    console.warn("HASEX_OS [AUDIT WARNING] // Failed writing audit log:", err);
   }
   
   return res.json({ success: true, message: "Record deleted from simulated MySQL storage grid." });
