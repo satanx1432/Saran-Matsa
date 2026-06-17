@@ -39,15 +39,16 @@ import { db, auth } from "../lib/firebase";
 import { doc, setDoc, serverTimestamp } from "firebase/firestore";
 import FocusTimerPlugin from "./FocusTimerPlugin";
 import MaverickLogo from "./MaverickLogo";
-
-interface Traits {
-  action: number;
-  persistence: number;
-  discipline: number;
-  awareness: number;
-  courage: number;
-  learning: number;
-}
+import {
+  loadTraits,
+  saveTraits,
+  applyTraitUpdates,
+  loadThreads,
+  resolveActiveThread,
+  saveThreads,
+  formatTimer,
+  type Traits,
+} from "../lib/storage";
 
 interface Node {
   id: string;
@@ -194,24 +195,14 @@ export default function MaverickEngine() {
   // Global sync-up event handler for thread selection from sidebar
   const reloadThreadsFromLocalStorage = () => {
     try {
-      const savedThreads = localStorage.getItem("maverick_chat_threads_unified") || localStorage.getItem("maverick_chat_threads");
-      if (savedThreads) {
-        const parsed: ChatThread[] = JSON.parse(savedThreads);
-        if (parsed.length > 0) {
-          setThreads(parsed);
-          const savedActiveId = localStorage.getItem("maverick_unified_active_thread_id");
-          if (savedActiveId && parsed.some(t => t.id === savedActiveId)) {
-            const activeThr = parsed.find(t => t.id === savedActiveId);
-            setActiveThreadId(savedActiveId);
-            if (activeThr) {
-              setActiveChannel(activeThr.channel || "cascade");
-              setActiveMode(activeThr.mode || "learn");
-            }
-          } else {
-            setActiveThreadId(parsed[0].id);
-            setActiveChannel(parsed[0].channel || "cascade");
-            setActiveMode(parsed[0].mode || "learn");
-          }
+      const loaded = loadThreads();
+      if (loaded.length > 0) {
+        setThreads(loaded as ChatThread[]);
+        const resolved = resolveActiveThread(loaded);
+        if (resolved) {
+          setActiveThreadId(resolved.activeId);
+          setActiveChannel(resolved.channel);
+          setActiveMode(resolved.mode);
         }
       }
     } catch (err) {
@@ -231,31 +222,16 @@ export default function MaverickEngine() {
   // Load components & local sessions from storage
   useEffect(() => {
     try {
-      const savedTraits = localStorage.getItem("maverick_adaptive_traits") || localStorage.getItem("hasex_adaptive_traits");
-      if (savedTraits) {
-        setTraits(JSON.parse(savedTraits));
-      }
+      setTraits(loadTraits());
 
-      const savedThreads = localStorage.getItem("maverick_chat_threads_unified") || localStorage.getItem("maverick_chat_threads");
-      if (savedThreads) {
-        const parsed: ChatThread[] = JSON.parse(savedThreads);
-        if (parsed.length > 0) {
-          setThreads(parsed);
-          const savedActiveId = localStorage.getItem("maverick_unified_active_thread_id");
-          if (savedActiveId && parsed.some(t => t.id === savedActiveId)) {
-            const activeThr = parsed.find(t => t.id === savedActiveId);
-            setActiveThreadId(savedActiveId);
-            if (activeThr) {
-              setActiveChannel(activeThr.channel || "cascade");
-              setActiveMode(activeThr.mode || "learn");
-            }
-          } else {
-            setActiveThreadId(parsed[0].id);
-            setActiveChannel(parsed[0].channel || "cascade");
-            setActiveMode(parsed[0].mode || "learn");
-          }
-        } else {
-          initializeDefaultThread();
+      const loaded = loadThreads();
+      if (loaded.length > 0) {
+        setThreads(loaded as ChatThread[]);
+        const resolved = resolveActiveThread(loaded);
+        if (resolved) {
+          setActiveThreadId(resolved.activeId);
+          setActiveChannel(resolved.channel);
+          setActiveMode(resolved.mode);
         }
       } else {
         initializeDefaultThread();
@@ -283,12 +259,11 @@ export default function MaverickEngine() {
       }, 1000);
     } else if (timeLeft === 0 && timerActive) {
       setTimerActive(false);
-      const newTraits = {
-        ...traits,
-        persistence: Math.min(1.0, traits.persistence + 0.05),
-        action: Math.min(1.0, traits.action + 0.04),
-        discipline: Math.min(1.0, traits.discipline + 0.03)
-      };
+      const newTraits = applyTraitUpdates(traits, {
+        persistence: 0.05,
+        action: 0.04,
+        discipline: 0.03
+      });
       saveTraitsRegistry(newTraits);
     }
     return () => {
@@ -321,14 +296,11 @@ export default function MaverickEngine() {
 
   const saveTraitsRegistry = (updatedTraits: Traits) => {
     setTraits(updatedTraits);
-    localStorage.setItem("maverick_adaptive_traits", JSON.stringify(updatedTraits));
-    localStorage.setItem("hasex_adaptive_traits", JSON.stringify(updatedTraits));
+    saveTraits(updatedTraits);
   };
 
   const saveThreadsToStorage = (latestThreads: ChatThread[], activeId: string) => {
-    localStorage.setItem("maverick_chat_threads_unified", JSON.stringify(latestThreads));
-    localStorage.setItem("maverick_chat_threads", JSON.stringify(latestThreads));
-    localStorage.setItem("maverick_unified_active_thread_id", activeId);
+    saveThreads(latestThreads, activeId);
   };
 
   const handleCreateNewThread = (channelType: "diagnostic" | "cascade", targetMode?: "learn" | "code" | "brainstorm" | "journal") => {
@@ -457,14 +429,8 @@ export default function MaverickEngine() {
       if (!response.ok) throw new Error("Diagnostics uplink returned failure.");
 
       const data: EngineResult = await response.json();
-      const finalTraits = { ...interimTraits };
       if (data.traitUpdates) {
-        Object.entries(data.traitUpdates).forEach(([k, val]) => {
-          const key = k as keyof Traits;
-          if (finalTraits[key] !== undefined && typeof val === "number") {
-            finalTraits[key] = Math.max(0.0, Math.min(1.0, finalTraits[key] + val));
-          }
-        });
+        const finalTraits = applyTraitUpdates(interimTraits, data.traitUpdates);
         saveTraitsRegistry(finalTraits);
       }
 
@@ -717,14 +683,8 @@ export default function MaverickEngine() {
         const data: EngineResult = await response.json();
 
         // Update traits inside the client engine
-        const updatedTraits = { ...traits };
         if (data.traitUpdates) {
-          Object.entries(data.traitUpdates).forEach(([key, val]) => {
-            const k = key as keyof Traits;
-            if (updatedTraits[k] !== undefined && typeof val === "number") {
-              updatedTraits[k] = Math.max(0.0, Math.min(1.0, updatedTraits[k] + val));
-            }
-          });
+          const updatedTraits = applyTraitUpdates(traits, data.traitUpdates);
           saveTraitsRegistry(updatedTraits);
         }
 
@@ -849,12 +809,11 @@ Please outline your current task or target objective below to resume.`,
     if (!text.trim()) return;
 
     setSubmittedReflections(e => ({ ...e, [msgId]: true }));
-    const upgraded = {
-      ...traits,
-      awareness: Math.min(1.0, traits.awareness + 0.05),
-      learning: Math.min(1.0, traits.learning + 0.03),
-      discipline: Math.min(1.0, traits.discipline + 0.02)
-    };
+    const upgraded = applyTraitUpdates(traits, {
+      awareness: 0.05,
+      learning: 0.03,
+      discipline: 0.02
+    });
     saveTraitsRegistry(upgraded);
   };
 
@@ -865,22 +824,17 @@ Please outline your current task or target objective below to resume.`,
       const updated = { ...prev, [msgId]: nextSteps };
 
       if (Object.keys(nextSteps).length === total && Object.values(nextSteps).every(Boolean)) {
-        const rewarded = {
-          ...traits,
-          persistence: Math.min(1.0, traits.persistence + 0.04),
-          discipline: Math.min(1.0, traits.discipline + 0.04)
-        };
+        const rewarded = applyTraitUpdates(traits, {
+          persistence: 0.04,
+          discipline: 0.04
+        });
         saveTraitsRegistry(rewarded);
       }
       return updated;
     });
   };
 
-  const formatTimer = (secs: number) => {
-    const mins = Math.floor(secs / 60);
-    const remainder = secs % 60;
-    return `${mins.toString().padStart(2, "0")}:${remainder.toString().padStart(2, "0")}`;
-  };
+  // formatTimer is now imported from ../lib/storage
 
   return (
     <div className="w-full h-full flex flex-col font-mono text-xs select-none relative bg-[#070708]">
