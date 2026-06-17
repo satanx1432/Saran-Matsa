@@ -154,8 +154,8 @@ export async function signInWithGooglePortal() {
           createdAt: serverTimestamp()
         });
       }
-    } catch {
-      // Fallback in case of read error: write fresh
+    } catch (readErr) {
+      console.warn("HASEX_OS [AUTH WARN] // Could not read existing user doc, writing fresh:", readErr);
       await setDoc(userDocRef, {
         uid: user.uid,
         email: user.email || "",
@@ -177,6 +177,7 @@ export async function logoutUserSession() {
     await signOut(auth);
   } catch (err) {
     console.error("HASEX_OS [AUTH ERROR] // Logout process broken:", err);
+    throw err;
   }
 }
 
@@ -205,7 +206,8 @@ export async function saveUserProfile(user: User) {
           createdAt: serverTimestamp()
         });
       }
-    } catch {
+    } catch (readErr) {
+      console.warn("HASEX_OS [PROFILE WARN] // Could not read existing user doc, writing fresh:", readErr);
       await setDoc(userDocRef, {
         uid: user.uid,
         email: user.email || "",

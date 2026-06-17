@@ -93,10 +93,10 @@ export default function StudyAlarmSection() {
         const data = await response.json();
         setAiSuggestion(data.suggestion);
       } else {
-        throw new Error();
+        throw new Error(`Suggestion API returned status ${response.status}`);
       }
-    } catch {
-      // Local fallback with easy words for 4 year old standard
+    } catch (err) {
+      console.warn("HASEX_OS [STUDY HELPER WARN] // Suggestion API failed, using local fallback:", err);
       const times = [
         "Right now is the best time! Go go go!",
         "In 5 minutes! Stretch your legs first!",

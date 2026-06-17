@@ -973,8 +973,8 @@ Format response exactly in JSON: { "taskType": "CODING", "complexity": 80 }`
       if (!classificationSuccess) {
         throw new Error("Router cascade failed.");
       }
-    } catch {
-      // RegEx fallback router
+    } catch (routerErr) {
+      console.warn("MAVERICK_ROUTER // All router cascade nodes failed, falling back to RegEx classification:", routerErr);
       const isCode = /code|programming|bug|write|js|ts|python|css|html|react|svg|logo|build|function|compiler|error|syntax/i.test(queryLower);
       const isPlan = /plan|brainstorm|strategy|schedule|sequence|design|project|roadmap/i.test(queryLower);
       const isJournal = /journal|reflect|feeling|mood|thought|diary|review|log/i.test(queryLower);
@@ -1258,8 +1258,9 @@ app.post("/api/transcribe", async (req, res) => {
   } catch (err: any) {
     console.error("Whisper v3 decapsulation pipeline failed:", err);
     return res.json({
-      success: true,
+      success: false,
       text: cleanFinalText,
+      error: "Speech-to-text pipeline failed; returning simulated transcript.",
       source: `${decoderModel} (Fallback)`,
       isRealTime: true
     });

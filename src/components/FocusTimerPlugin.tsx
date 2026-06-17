@@ -174,7 +174,7 @@ export default function FocusTimerPlugin() {
       };
       localStorage.setItem("maverick_saved_timer", JSON.stringify(stateToSave));
     } catch (err) {
-      // safe bypass
+      console.warn("MAVERICK // Failed to persist timer state to localStorage:", err);
     }
   }, [timeLeft, totalSeconds, isActive, sessionState, taskName]);
 
